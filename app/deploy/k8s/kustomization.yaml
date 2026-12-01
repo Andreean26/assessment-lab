@@ -1,0 +1,42 @@
+# Kustomize entry point for the production namespace.
+#
+# Included: namespace, non-secret config, migration Job, api/web Deployments,
+# backup CronJob, PodDisruptionBudgets.
+#
+# Deliberately NOT included:
+#   02-secret.example.yaml            example only — use External Secrets
+#   external-secrets.example.yaml     apply once, after the operator exists
+#   09-gateway.yaml                   needs a GatewayClass + TLS certificate
+#   10-runner-db-init-job.yaml        local only
+#   11/12/13                           Phase 3 sandbox (separate namespace)
+#
+# Build/inspect: kubectl kustomize app/deploy/k8s
+# Apply:         kubectl apply -k app/deploy/k8s   (after 09-gateway separately)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# No global namespace: sandbox objects must stay in their own namespace.
+resources:
+  - 00-namespace.yaml
+  - 01-configmap.yaml
+  - 06-api-migration-job.yaml
+  - 07-api-deployment.yaml
+  - 08-web-deployment.yaml
+  - 14-backup-cronjob.yaml
+  - 15-pdb.yaml
+  # - 09-gateway.yaml
+  # - external-secrets.example.yaml
+  # - 11-sandbox-namespace.yaml
+  # - 12-runner-deployment.yaml
+  # - 13-sandbox-networkpolicy.yaml
+
+# The migration Job is replaced per release (a Job template is immutable).
+# Prefer rendering with a fresh name each release, e.g.:
+#   kustomize edit set nameprefix ""  # or a small overlay per release
+# Keeping the resource listed here means `kubectl apply -k` on an existing
+# release will be rejected until the name changes — that is intentional.
+images:
+  - name: <IMAGE_REGISTRY>/assessmentlab-api
+    newTag: <RELEASE_TAG>
+  - name: <IMAGE_REGISTRY>/assessmentlab-web
+    newTag: <RELEASE_TAG>

@@ -1,0 +1,99 @@
+# Web static server (Vite build served by Caddy, non-root, port 8080).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: assessmentlab-web
+  namespace: assessmentlab
+  labels:
+    app: assessmentlab-web
+    app.kubernetes.io/part-of: assessmentlab
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: assessmentlab-web
+  template:
+    metadata:
+      labels:
+        app: assessmentlab-web
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: assessmentlab-web
+      containers:
+        - name: web
+          image: <IMAGE_REGISTRY>/assessmentlab-web:<RELEASE_TAG>
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # CSP img-src: narrow to the media bucket path, NOT all of storage.
+            - name: CAP_S3_PUBLIC_ORIGIN
+              value: "https://storage.googleapis.com/<BUCKET_MEDIA>/"
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            periodSeconds: 10
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 20
+            timeoutSeconds: 2
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            # Caddy needs a writable /data for its lock file.
+            - name: caddy-data
+              mountPath: /data
+      volumes:
+        - name: caddy-data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: assessmentlab-web
+  namespace: assessmentlab
+  labels:
+    app: assessmentlab-web
+    app.kubernetes.io/part-of: assessmentlab
+spec:
+  type: ClusterIP
+  selector:
+    app: assessmentlab-web
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080

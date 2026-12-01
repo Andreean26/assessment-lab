@@ -1,0 +1,219 @@
+# AssessmentLab — LOCAL DEVELOPMENT ONLY.
+#
+#   docker compose -f app/deploy/docker-compose.yml up --build
+#
+# Everything here is a local stand-in for a managed service:
+#   postgres  -> your PostgreSQL 16 server (roles.sql is run on first boot)
+#   seaweedfs -> your S3-compatible bucket      (S3 gateway on :8333)
+#   mailpit   -> your SMTP relay                (SMTP :1025, UI :8025)
+#   mock-oidc -> Google Identity                (OIDC issuer :9090)
+#   caddy     -> the GKE Gateway                (single origin :8080)
+#
+# NONE of this is deployed to production. In production the database, storage,
+# email and OIDC provider are external services (see app/deploy/k8s/README.md).
+#
+# Optional profiles:
+#   --profile sandbox   Phase 3 only: dind + runner (privileged, never in prod here)
+
+name: assessmentlab
+
+services:
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 16. The bootstrap SQL is idempotent and runs once, on an empty
+  # data directory. To re-run it against an existing volume:
+  #   docker compose exec postgres psql -U postgres -d postgres \
+  #     -v owner_password=... -v app_password=... -v backup_password=... \
+  #     -f /opt/bootstrap/roles.sql
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${COMPOSE_POSTGRES_ADMIN_PASSWORD:-dev-postgres-admin}
+      # Stay in the maintenance DB; roles.sql creates `assessmentlab` itself.
+      POSTGRES_DB: postgres
+      OWNER_PASSWORD: ${COMPOSE_DB_OWNER_PASSWORD:-dev-owner-password}
+      APP_PASSWORD: ${COMPOSE_DB_APP_PASSWORD:-dev-app-password}
+      BACKUP_PASSWORD: ${COMPOSE_DB_BACKUP_PASSWORD:-dev-backup-password}
+      RUNNER_PASSWORD: ${COMPOSE_DB_RUNNER_PASSWORD:-dev-runner-password}
+    ports:
+      - "${COMPOSE_POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init-local.sql:/docker-entrypoint-initdb.d/10-roles.sql:ro
+      - ./db/roles.sql:/opt/bootstrap/roles.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ---------------------------------------------------------------------------
+  # SeaweedFS with its S3 gateway. Credentials match deploy/seaweedfs/s3.json.
+  # The bucket is created by the API on first start (CAP_S3_AUTO_CREATE_BUCKET).
+  # ---------------------------------------------------------------------------
+  seaweedfs:
+    image: chrislusf/seaweedfs:3.80
+    command: >
+      server -s3 -s3.config=/etc/seaweedfs/s3.json -dir=/data -ip=seaweedfs
+    ports:
+      - "${COMPOSE_SEAWEEDFS_S3_PORT:-8333}:8333"
+      - "${COMPOSE_SEAWEEDFS_MASTER_PORT:-9333}:9333"
+    volumes:
+      - seaweedfs-data:/data
+      - ./seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  # ---------------------------------------------------------------------------
+  # Mailpit: SMTP sink with a web inbox. CAP_SMTP_* points at it.
+  # ---------------------------------------------------------------------------
+  mailpit:
+    image: axllent/mailpit:v1.32
+    environment:
+      MP_SMTP_BIND_ADDR: 0.0.0.0:1025
+      MP_UI_BIND_ADDR: 0.0.0.0:8025
+    ports:
+      - "${COMPOSE_MAILPIT_SMTP_PORT:-1025}:1025"
+      - "${COMPOSE_MAILPIT_UI_PORT:-8025}:8025"
+
+  # ---------------------------------------------------------------------------
+  # Mock OIDC server standing in for Google Identity.
+  # Browser AND API must reach the issuer by the SAME URL. On Docker Desktop
+  # both can use http://host.docker.internal:9090/default (and set
+  # CAP_OIDC_ISSUER to that). On Linux add `host.docker.internal` to /etc/hosts
+  # or use a DNS name that resolves on both sides.
+  # ---------------------------------------------------------------------------
+  mock-oidc:
+    image: ghcr.io/navikt/mock-oauth2-server:2.1.10
+    environment:
+      SERVER_PORT: "9090"
+      JSON_CONFIG: '{"interactiveLogin": true}'
+    ports:
+      - "${COMPOSE_MOCK_OIDC_PORT:-9090}:9090"
+
+  # ---------------------------------------------------------------------------
+  # Reverse proxy: the single origin (mirrors the GKE Gateway routes).
+  # ---------------------------------------------------------------------------
+  caddy:
+    image: caddy:2.11.7-alpine
+    depends_on:
+      - api
+      - web
+    ports:
+      - "${COMPOSE_HTTP_PORT:-8080}:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+  # ---------------------------------------------------------------------------
+  # Go API. Built from app/backend (other workers own that Dockerfile).
+  # ---------------------------------------------------------------------------
+  api:
+    build:
+      context: ../backend
+    env_file:
+      - path: ../../.env
+        required: false
+    environment:
+      CAP_ENV: ${CAP_ENV:-local}
+      CAP_HTTP_PORT: "8080"
+      CAP_LOG_LEVEL: ${CAP_LOG_LEVEL:-debug}
+      # Container-to-container hostnames override whatever .env says.
+      CAP_DATABASE_URL: postgres://assessmentlab_app:${COMPOSE_DB_APP_PASSWORD:-dev-app-password}@postgres:5432/assessmentlab?sslmode=disable
+      # Owner role, only for `docker compose run --rm api migrate`.
+      CAP_MIGRATION_DATABASE_URL: postgres://assessmentlab_owner:${COMPOSE_DB_OWNER_PASSWORD:-dev-owner-password}@postgres:5432/assessmentlab?sslmode=disable
+      CAP_S3_ENDPOINT: http://seaweedfs:8333
+      CAP_S3_PUBLIC_ORIGIN: ${CAP_S3_PUBLIC_ORIGIN:-http://localhost:8333}
+      CAP_S3_REGION: ${CAP_S3_REGION:-us-east-1}
+      CAP_S3_BUCKET: ${CAP_S3_BUCKET:-cap-media}
+      CAP_S3_ACCESS_KEY: ${CAP_S3_ACCESS_KEY:-assessmentlab-local}
+      CAP_S3_SECRET_KEY: ${CAP_S3_SECRET_KEY:-assessmentlab-local-secret}
+      CAP_S3_FORCE_PATH_STYLE: "true"
+      CAP_S3_AUTO_CREATE_BUCKET: "true"
+      # Media milestone: POST /api/v1/media and GET /api/v1/media/{id} are only
+      # registered when this is true. Local SeaweedFS creates the bucket.
+      CAP_MEDIA_ENABLED: "true"
+      CAP_JWT_SECRET: ${CAP_JWT_SECRET:-local-dev-only-jwt-secret-change-me-32b}
+      CAP_SMTP_HOST: mailpit
+      CAP_SMTP_PORT: "1025"
+      CAP_SMTP_TLS_MODE: none
+      CAP_SMTP_FROM: ${CAP_SMTP_FROM:-AssessmentLab <no-reply@example.com>}
+      CAP_APP_PUBLIC_ORIGIN: ${CAP_APP_PUBLIC_ORIGIN:-http://localhost:8080}
+      # Local OIDC. The issuer URL must be reachable by BOTH the browser and the
+      # API container, so use host.docker.internal here (add it to /etc/hosts on
+      # Linux). The mock server ignores these client credentials, but the app
+      # requires them to be non-empty.
+      CAP_OIDC_ISSUER: ${CAP_OIDC_ISSUER:-http://host.docker.internal:9090/default}
+      CAP_GOOGLE_CLIENT_ID: ${CAP_GOOGLE_CLIENT_ID:-mock-client}
+      CAP_GOOGLE_CLIENT_SECRET: ${CAP_GOOGLE_CLIENT_SECRET:-mock-secret}
+      CAP_GOOGLE_REDIRECT_URL: ${CAP_GOOGLE_REDIRECT_URL:-http://localhost:8080/api/v1/auth/google/callback}
+      CAP_PORTAL_GOOGLE_REDIRECT_URL: ${CAP_PORTAL_GOOGLE_REDIRECT_URL:-http://localhost:8080/api/v1/portal/auth/google/callback}
+      CAP_BOOTSTRAP_SUPER_ADMIN_EMAIL: ${CAP_BOOTSTRAP_SUPER_ADMIN_EMAIL:-admin@example.com}
+      CAP_MIGRATE_ON_START: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # React SPA served by Caddy (app/frontend/Dockerfile, port 8080, non-root).
+  # ---------------------------------------------------------------------------
+  web:
+    build:
+      context: ../frontend
+      args:
+        # Same-origin deployment: the SPA calls `/api/v1` through Caddy/Gateway.
+        # Relative on purpose — never bake an absolute host into the bundle.
+        # OPTIONAL: ignored if app/frontend/Dockerfile declares no
+        # VITE_API_BASE_URL build arg; the app then uses its own default.
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api/v1}
+    environment:
+      # Used by the container's Caddyfile for the CSP img-src.
+      CAP_S3_PUBLIC_ORIGIN: ${CAP_S3_PUBLIC_ORIGIN:-http://localhost:8333}
+    depends_on:
+      - api
+
+  # ---------------------------------------------------------------------------
+  # Phase 3 only (--profile sandbox). Privileged dind is a local convenience;
+  # production requires kernel isolation (gVisor / microVM) — see TRD 7.3.
+  # ---------------------------------------------------------------------------
+  dind:
+    image: docker:29-dind
+    profiles: ["sandbox"]
+    privileged: true
+    environment:
+      DOCKER_TLS_CERTDIR: /certs
+    volumes:
+      - dind-certs:/certs
+
+  runner:
+    profiles: ["sandbox"]
+    build:
+      context: ../runner
+    depends_on:
+      - dind
+    env_file:
+      - path: ../../.env
+        required: false
+    environment:
+      CAP_ENV: ${CAP_ENV:-local}
+      CAP_LOG_LEVEL: ${CAP_LOG_LEVEL:-debug}
+      CAP_RUNNER_DRIVER: docker
+      CAP_RUNNER_DOCKER_HOST: tcp://dind:2376
+      CAP_RUNNER_CONCURRENCY: "2"
+      CAP_DATABASE_URL: postgres://cap_runner:${COMPOSE_DB_RUNNER_PASSWORD:-dev-runner-password}@postgres:5432/assessmentlab?sslmode=disable
+    volumes:
+      - dind-certs:/certs:ro
+
+volumes:
+  pgdata:
+  seaweedfs-data:
+  caddy-data:
+  caddy-config:
+  dind-certs:

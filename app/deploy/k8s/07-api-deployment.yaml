@@ -1,0 +1,118 @@
+# API server: stateless Go binary, 2 replicas spread across zones.
+# No args: the image ENTRYPOINT (/app/api) runs the HTTP server.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: assessmentlab-api
+  namespace: assessmentlab
+  labels:
+    app: assessmentlab-api
+    app.kubernetes.io/part-of: assessmentlab
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: assessmentlab-api
+  template:
+    metadata:
+      labels:
+        app: assessmentlab-api
+    spec:
+      terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: assessmentlab-api
+      containers:
+        - name: api
+          image: <IMAGE_REGISTRY>/assessmentlab-api:<RELEASE_TAG>
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: assessmentlab-config
+            - secretRef:
+                name: assessmentlab-secrets
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          # Liveness does NOT touch the database: a DB failover must not restart
+          # pods in a loop.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # Readiness checks database + object storage (HeadBucket) in <=3s.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                # Gives the load balancer time to drain this pod before SIGTERM.
+                command: ["sleep", "5"]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          # Uncomment together with the volume when using
+          # sslmode=verify-ca&sslrootcert=/etc/cloudsql/server-ca.pem
+          # volumeMounts:
+          #   - name: cloudsql-ca
+          #     mountPath: /etc/cloudsql
+          #     readOnly: true
+      # Optional: server CA for sslmode=verify-ca (ConfigMap holds server-ca.pem).
+      # The certificate is public, not a Secret.
+      # volumes:
+      #   - name: cloudsql-ca
+      #     configMap:
+      #       name: assessmentlab-db-ca
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: assessmentlab-api
+  namespace: assessmentlab
+  labels:
+    app: assessmentlab-api
+    app.kubernetes.io/part-of: assessmentlab
+spec:
+  type: ClusterIP
+  selector:
+    app: assessmentlab-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080

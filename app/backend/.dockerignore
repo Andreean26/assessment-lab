@@ -1,0 +1,13 @@
+.git
+.gitignore
+README.md
+.env
+.env.*
+*.test
+*.out
+coverage.*
+dist/
+bin/
+tmp/
+Dockerfile
+.dockerignore

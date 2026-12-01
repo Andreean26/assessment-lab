@@ -1,0 +1,118 @@
+# =============================================================================
+# Phase 3 — runner + dind (excluded from kustomization.yaml).
+# =============================================================================
+# One pod = a privileged dind daemon + the runner talking to it over TLS on
+# localhost:2376. Never mount the host docker socket.
+#
+# Scheduling: only the tainted sandbox node pool
+#   node label  assessmentlab.io/pool: sandbox
+#   taint       assessmentlab.io/pool=sandbox:NoSchedule
+#
+# Production additionally requires kernel isolation (GKE Sandbox/gVisor or a
+# microvm RuntimeClass) before CODING questions are enabled for real exams.
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: assessmentlab-runner
+  namespace: assessmentlab-sandbox
+  labels:
+    app: assessmentlab-runner
+    app.kubernetes.io/part-of: assessmentlab
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: assessmentlab-runner
+  template:
+    metadata:
+      labels:
+        app: assessmentlab-runner
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        assessmentlab.io/pool: sandbox
+      tolerations:
+        - key: assessmentlab.io/pool
+          operator: Equal
+          value: sandbox
+          effect: NoSchedule
+      # Optional kernel isolation (verify availability in your cluster):
+      # runtimeClassName: gvisor
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        # --- privileged docker daemon, reachable only inside this pod --------
+        - name: dind
+          image: <IMAGE_REGISTRY>/docker:29-dind
+          args:
+            - "--tlsverify"
+            - "--tlscacert=/certs/ca.pem"
+            - "--tlscert=/certs/server-cert.pem"
+            - "--tlskey=/certs/server-key.pem"
+            - "--host=tcp://0.0.0.0:2376"
+          env:
+            - name: DOCKER_TLS_CERTDIR
+              value: /certs
+          securityContext:
+            privileged: true
+            allowPrivilegeEscalation: true
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          volumeMounts:
+            - name: dind-certs
+              mountPath: /certs
+            - name: dind-storage
+              mountPath: /var/lib/docker
+        # --- runner: non-root, no capabilities, read-only rootfs -------------
+        - name: runner
+          image: <IMAGE_REGISTRY>/assessmentlab-runner:<RELEASE_TAG>
+          envFrom:
+            - configMapRef:
+                name: runner-config
+            - secretRef:
+                name: runner-secrets
+          env:
+            - name: DOCKER_TLS_VERIFY
+              value: "1"
+            - name: DOCKER_CERT_PATH
+              value: /certs/client
+            - name: DOCKER_HOST
+              value: tcp://localhost:2376
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: dind-certs
+              mountPath: /certs
+              readOnly: true
+            - name: runner-tmp
+              mountPath: /tmp
+      volumes:
+        - name: dind-certs
+          emptyDir: {}
+        # Swap for an ephemeral/gp3-style PVC (with the right storage class) if
+        # the local node disk is too small for the runtime images.
+        - name: dind-storage
+          emptyDir:
+            sizeLimit: 10Gi
+        - name: runner-tmp
+          emptyDir: {}

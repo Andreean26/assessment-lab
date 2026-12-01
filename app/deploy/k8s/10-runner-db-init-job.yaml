@@ -1,0 +1,81 @@
+# =============================================================================
+# LOCAL / DEVELOPMENT ONLY — EXCLUDED FROM PRODUCTION.
+# =============================================================================
+# Creates the Phase 3 role `cap_runner` idempotently, using an admin connection.
+# Production does NOT run this Job: the database administrator creates the role
+# by hand with the same least-privilege grants (see app/deploy/db/README.md and
+# TRD 7.2.3 step 4).
+#
+# It is not referenced by kustomization.yaml. Apply explicitly:
+#   kubectl apply -f 10-runner-db-init-job.yaml
+# =============================================================================
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: assessmentlab-runner-db-init
+  namespace: assessmentlab
+  labels:
+    app.kubernetes.io/name: assessmentlab-runner-db-init
+    app.kubernetes.io/component: setup
+spec:
+  ttlSecondsAfterFinished: 600
+  backoffLimit: 2
+  template:
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: psql
+          image: postgres:16-alpine
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 \
+                   -v runner_password="$RUNNER_PASSWORD" <<'SQL'
+              SELECT format('CREATE ROLE cap_runner LOGIN PASSWORD %L', :'runner_password')
+              WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cap_runner')
+              \gexec
+              ALTER ROLE cap_runner WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION
+                PASSWORD :'runner_password';
+              GRANT CONNECT ON DATABASE assessmentlab TO cap_runner;
+              GRANT USAGE ON SCHEMA public TO cap_runner;
+              DO $$
+              BEGIN
+                IF to_regclass('public.code_submissions') IS NOT NULL THEN
+                  GRANT SELECT ON code_submissions, candidate_attempts, group_questions TO cap_runner;
+                  GRANT UPDATE ON code_submissions TO cap_runner;
+                END IF;
+              END
+              $$;
+              SQL
+          env:
+            # Admin/owner connection string. Local clusters only.
+            - name: ADMIN_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: assessmentlab-db-owner
+                  key: CAP_DATABASE_URL
+            - name: RUNNER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: runner-secrets
+                  key: CAP_RUNNER_DB_PASSWORD
+          securityContext:
+            runAsUser: 70
+            runAsGroup: 70
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi

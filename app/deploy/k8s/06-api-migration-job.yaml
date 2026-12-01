@@ -1,0 +1,72 @@
+# One migration Job per release: a Job's pod template is immutable, so bump
+# <RELEASE_TAG> every time (e.g. assessmentlab-db-migrate-v1.4.0).
+# Must complete BEFORE the api Deployment is rolled out.
+#
+# Uses the owner role (assessmentlab-db-owner), never the app role.
+# The migration takes advisory lock 748291038 with lock_timeout 5s; failures
+# retry via backoffLimit and the rollout must stop.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: assessmentlab-db-migrate-<RELEASE_TAG>
+  namespace: assessmentlab
+  labels:
+    app.kubernetes.io/name: assessmentlab-db-migrate
+    app.kubernetes.io/part-of: assessmentlab
+spec:
+  ttlSecondsAfterFinished: 600
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app: assessmentlab-db-migrate
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: <IMAGE_REGISTRY>/assessmentlab-api:<RELEASE_TAG>
+          # `migrate` is the only sub-command used here (the binary also accepts
+          # `seed`, which is local-only and never run in production).
+          args: ["migrate"]
+          envFrom:
+            # Production config validation requires all mandatory variables.
+            - configMapRef:
+                name: assessmentlab-config
+            - secretRef:
+                name: assessmentlab-secrets
+          env:
+            # env wins over the app-role CAP_DATABASE_URL from envFrom.
+            - name: CAP_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: assessmentlab-db-owner
+                  key: CAP_DATABASE_URL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          # Uncomment together with the volume if CAP_DATABASE_URL uses
+          # sslmode=verify-ca&sslrootcert=/etc/cloudsql/server-ca.pem
+          # volumeMounts:
+          #   - name: cloudsql-ca
+          #     mountPath: /etc/cloudsql
+          #     readOnly: true
+      # volumes:
+      #   - name: cloudsql-ca
+      #     configMap:
+      #       name: assessmentlab-db-ca

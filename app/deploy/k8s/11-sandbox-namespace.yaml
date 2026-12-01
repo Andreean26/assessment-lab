@@ -1,0 +1,50 @@
+# =============================================================================
+# Phase 3 — sandbox namespace (do not install before coding questions are live).
+# =============================================================================
+# The sandbox is isolated in its own namespace and its own tainted node pool.
+# Pod Security is privileged ONLY here, because dind requires it.
+#
+# In production the runner-secrets Secret below is NOT applied; it is replaced by
+# the ExternalSecret of the same name from external-secrets.example.yaml.
+# =============================================================================
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: assessmentlab-sandbox
+  labels:
+    app.kubernetes.io/part-of: assessmentlab
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: runner-config
+  namespace: assessmentlab-sandbox
+  labels:
+    app.kubernetes.io/part-of: assessmentlab
+data:
+  CAP_ENV: "production"
+  CAP_LOG_LEVEL: "info"
+  # Only the docker driver exists; `kubernetes` is rejected at startup.
+  CAP_RUNNER_DRIVER: "docker"
+  CAP_RUNNER_DOCKER_HOST: "tcp://localhost:2376"
+  CAP_RUNNER_CONCURRENCY: "2"
+---
+# EXAMPLE ONLY. Local clusters: replace the placeholders and apply.
+# Production: delete this object and let External Secrets Operator create it.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: runner-secrets
+  namespace: assessmentlab-sandbox
+  labels:
+    app.kubernetes.io/part-of: assessmentlab
+type: Opaque
+stringData:
+  # runtime role (SELECT on code_submissions/candidate_attempts/group_questions,
+  # UPDATE on code_submissions). Never the app or owner role.
+  CAP_DATABASE_URL: "postgres://cap_runner:<RUNNER_DB_PASSWORD>@<DB_HOST>:5432/assessmentlab?sslmode=verify-ca&sslrootcert=/etc/cloudsql/server-ca.pem"
+  # Only used by the local 10-runner-db-init-job.
+  CAP_RUNNER_DB_PASSWORD: "<RUNNER_DB_PASSWORD>"

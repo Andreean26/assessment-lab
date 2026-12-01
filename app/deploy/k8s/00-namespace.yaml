@@ -1,0 +1,11 @@
+# Application namespace. Restricted Pod Security is achievable for api/web;
+# the sandbox namespace (11-sandbox-namespace.yaml) is separate and privileged.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: assessmentlab
+  labels:
+    app.kubernetes.io/part-of: assessmentlab
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

@@ -1,0 +1,14 @@
+{
+  "identities": [
+    {
+      "name": "assessmentlab-local",
+      "credentials": [
+        {
+          "accessKey": "assessmentlab-local",
+          "secretKey": "assessmentlab-local-secret"
+        }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

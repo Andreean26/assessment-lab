@@ -1,0 +1,121 @@
+# Daily encrypted logical backup at 02:00 Asia/Jakarta.
+#   pg_dump (read-only role) -> gzip -> rclone crypt -> backup bucket.
+# This is the SECOND tier: the managed PostgreSQL's own daily backup + PITR is
+# the primary recovery path. Restore outline: app/deploy/k8s/README.md.
+#
+# `--s3-no-check-bucket` is required because the backup service account may not
+# read bucket metadata (no storage.buckets.get) and must not create the bucket.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: assessmentlab-backup
+  namespace: assessmentlab
+  labels:
+    app.kubernetes.io/name: assessmentlab-backup
+    app.kubernetes.io/component: backup
+    app.kubernetes.io/part-of: assessmentlab
+spec:
+  schedule: "0 2 * * *"
+  timeZone: Asia/Jakarta
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app: assessmentlab-backup
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          initContainers:
+            # pipefail: a failed pg_dump fails the pod, so no partial dump is uploaded.
+            - name: dump
+              image: postgres:16-alpine
+              command: ["/bin/sh", "-c"]
+              args:
+                - >-
+                  set -euo pipefail;
+                  pg_dump --no-owner --no-privileges --dbname="$BACKUP_DATABASE_URL"
+                  | gzip -9 > "/backup/assessmentlab-$(date -u +%Y%m%dT%H%M%SZ).sql.gz"
+              env:
+                - name: BACKUP_DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: assessmentlab-backup-db
+                      key: BACKUP_DATABASE_URL
+              securityContext:
+                runAsUser: 70
+                runAsGroup: 70
+                runAsNonRoot: true
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+                # Uncomment with the volume when BACKUP_DATABASE_URL uses
+                # sslmode=verify-ca&sslrootcert=/etc/cloudsql/server-ca.pem
+                # - name: cloudsql-ca
+                #   mountPath: /etc/cloudsql
+                #   readOnly: true
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+          containers:
+            # --immutable never overwrites an existing object.
+            - name: upload
+              image: rclone/rclone:1.72.0
+              args:
+                - copy
+                - /backup
+                - "backup:"
+                - --immutable
+                - --s3-no-check-bucket
+                - --include
+                - assessmentlab-*.sql.gz
+              env:
+                - name: RCLONE_CONFIG
+                  value: /tmp/rclone.conf
+              envFrom:
+                - secretRef:
+                    name: assessmentlab-backup-secrets
+              securityContext:
+                runAsUser: 10001
+                runAsGroup: 10001
+                runAsNonRoot: true
+                readOnlyRootFilesystem: true
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+          securityContext:
+            fsGroup: 70
+          volumes:
+            - name: backup
+              emptyDir: {}
+            - name: tmp
+              emptyDir: {}
+            # - name: cloudsql-ca
+            #   configMap:
+            #     name: assessmentlab-db-ca

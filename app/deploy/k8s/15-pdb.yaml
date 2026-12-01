@@ -1,0 +1,26 @@
+# The last replica is never evicted during node drain or cluster upgrade.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: assessmentlab-api
+  namespace: assessmentlab
+  labels:
+    app.kubernetes.io/part-of: assessmentlab
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: assessmentlab-api
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: assessmentlab-web
+  namespace: assessmentlab
+  labels:
+    app.kubernetes.io/part-of: assessmentlab
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: assessmentlab-web

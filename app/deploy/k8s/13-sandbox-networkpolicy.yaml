@@ -1,0 +1,61 @@
+# =============================================================================
+# Phase 3 — sandbox network isolation (excluded from kustomization.yaml).
+# =============================================================================
+# Default deny everything, then open only what the runner needs:
+#   DNS 53        -> cluster DNS
+#   PostgreSQL    -> the database's private address only
+#   HTTPS 443     -> private.googleapis.com (image mirror) only; drop this rule
+#                    and pre-pull runtime images onto the node if you prefer.
+#
+# Requires a CNI that enforces NetworkPolicy (GKE Dataplane V2).
+# Replace <DB_PRIVATE_IP_CIDR> and <PRIVATE_GOOGLE_APIS_CIDR>.
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-default-deny
+  namespace: assessmentlab-sandbox
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: runner-egress
+  namespace: assessmentlab-sandbox
+spec:
+  podSelector:
+    matchLabels:
+      app: assessmentlab-runner
+  policyTypes:
+    - Egress
+  egress:
+    # DNS (kube-dns / NodeLocal DNSCache).
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # PostgreSQL primary: private IP only.
+    - to:
+        - ipBlock:
+            cidr: <DB_PRIVATE_IP_CIDR>
+      ports:
+        - protocol: TCP
+          port: 5432
+    # Pull runtime images (python/node/golang/temurin) from private Google APIs.
+    # Comment out if runtime images are pre-pulled on the sandbox node.
+    - to:
+        - ipBlock:
+            cidr: <PRIVATE_GOOGLE_APIS_CIDR>
+      ports:
+        - protocol: TCP
+          port: 443
